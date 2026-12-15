@@ -20,8 +20,9 @@ _RESERVED_NAMES = {
 
 
 class FileTransferManager:
-    def __init__(self, name: str, tcp_port: int, ui: ConsoleUI):
+    def __init__(self, name: str, tcp_port: int, ui: ConsoleUI, chat=None):
         self.name = name
+        self.chat = chat  # ChatManager nhận các kết nối MSG
         self.tcp_port = tcp_port
         self.running = True
 
@@ -145,43 +146,28 @@ class FileTransferManager:
             ).start()
 
     def tcp_receiver(self, conn: socket.socket, addr):
-        ...
-        # Chờ implement xong chat rồi thêm cmd == "FILE vào"
+        # Frame đầu tiên quyết định loại kết nối: FILE (1 file rồi đóng) hoặc MSG (phiên chat)
+        try:
+            header = recv_header(conn)
+            if header is None:
+                return
+            cmd, length, args = header
+            if cmd == "FILE":
+                if len(args) == 2:
+                    raw_filename, sender_name = args
+                    self._receive_file_stream(conn, sender_name, raw_filename, length)
+            elif cmd == "MSG" and self.chat is not None:
+                self.chat.handle_incoming(conn, addr, length, args)  # chạy vòng nhận chat đến khi đóng
+            # BYE ngay frame đầu: không có phiên nào, chỉ cần đóng
+        except (ConnectionError, ValueError, OSError) as e:
+            if self.running:
+                self.ui.print_line(f"[!] Rejected connection from {addr[0]}:{addr[1]}: {e}")
+        finally:
+            try:
+                conn.close()
+            except OSError:
+                pass
 
-        # try:
-        #     while self.running:
-        #         header = recv_header(conn)
-        #         if header is None:
-        #             break
-
-        #         cmd, length, args = header
-
-        #         if cmd == "FILE":
-        #             if len(args) != 2:
-        #                 break
-        #             raw_filename, sender_name = args[0], args[1]
-        #             self._receive_file_stream(conn, sender_name, raw_filename, length)
-        #             break  # Kết nối truyền file đóng ngay sau khi nhận xong 1 file
-
-        #         elif cmd == "MSG":
-        #             # TODO: Đọc payload bằng recv_exact(conn, length), lưu vào chat_histories và hiển thị/tăng unread_counts
-        #             break
-
-        #         elif cmd == "BYE":
-        #             # TODO: Đánh dấu đối phương chủ động rời phiên chat và thoát vòng lặp
-        #             break
-
-        #         else:
-        #             break
-        # except (ConnectionError, ValueError, OSError):
-        #     pass
-        # finally:
-        #     # TODO: Nếu là kết nối chat 2 chiều, xóa conn khỏi self.connections và cập nhật self.active_peer
-        #     try:
-        #         conn.close()
-        #     except OSError:
-        #         pass
-        
     def _receive_file_stream(self, conn: socket.socket, sender: str, raw_filename: str, file_size: int):
         filename = self._sanitize_filename(raw_filename)
         if filename is None:
