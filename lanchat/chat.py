@@ -1,14 +1,30 @@
 import socket
 import threading
 
-from .config import CONNECT_TIMEOUT, ENCODING, MAX_MSG
-from .protocol import FrameReader, ProtocolError, encode_frame
+from protocol import *
+from ui import ConsoleUI
+
+CONNECT_TIMEOUT = 5.0
+
+
+def parse_sender(args):
+    """MSG|<len>|<tên người gửi>|<cổng TCP người gửi> -> (tên, cổng)."""
+    if len(args) != 2 or not args[1].isdigit() or not 1 <= int(args[1]) <= 65535:
+        raise ValueError(f"MSG header phải là MSG|<len>|<name>|<port>, nhận được {args!r}")
+    return args[0], int(args[1])
+
+
+def read_msg_payload(sock: socket.socket, length: int) -> str:
+    if length > MAX_MSG:
+        raise ValueError(f"Tin nhắn vượt quá {MAX_MSG} bytes.")
+    return recv_exact(sock, length).decode(ENCODING, errors="replace")
 
 
 class Connection:
-    def __init__(self, sock, reader, name, key, outgoing):
+    """Một kết nối TCP chat 2 chiều với một peer."""
+
+    def __init__(self, sock, name, key, outgoing):
         self.sock = sock
-        self.reader = reader
         self.name = name
         self.key = key
         self.outgoing = outgoing
@@ -29,7 +45,7 @@ class Connection:
             self.closed_by_us = by_us
         if send_bye:
             try:
-                self.send(encode_frame("BYE"))
+                self.send(encode_bye_frame())
             except OSError:
                 pass
         try:
@@ -43,12 +59,13 @@ class Connection:
 
 
 class ChatManager:
-    def __init__(self, my_name, my_port, ui):
+    def __init__(self, my_name, my_port, ui: ConsoleUI, connections=None):
         self.my_name = my_name
         self.my_port = my_port
         self.ui = ui
         self._lock = threading.Lock()
-        self.connections = {}
+        # (ip, port) -> Connection; truyền dict chung với Discovery để nó gỡ peer đã offline
+        self.connections = {} if connections is None else connections
         self.history = {}
         self.pending = {}
         self.names = {}
@@ -87,15 +104,15 @@ class ChatManager:
             k = conn.key if conn else key
             return self.current is not None and self.current == k
 
+    # ------------------------------------------------------------------
+    # Mở kết nối chat (chiều đi)
+    # ------------------------------------------------------------------
     def open_chat(self, key, name):
         with self._lock:
             conn = self._find_conn_locked(key, name)
-            if conn is not None and conn.key == self.current:
-                already = True
-            else:
-                already = False
+            already = conn is not None and conn.key == self.current
         if already:
-            self.ui.show_message(f"[*] Already chatting with {conn.name}")
+            self.ui.print_line(f"[*] Already chatting with {conn.name}")
             return True
 
         new = conn is None
@@ -105,9 +122,9 @@ class ChatManager:
                 sock = socket.create_connection((ip, port), timeout=CONNECT_TIMEOUT)
                 sock.settimeout(None)
             except OSError as e:
-                self.ui.show_message(f"[!] Cannot connect to {name} ({ip}:{port}): {e}")
+                self.ui.print_line(f"[!] Cannot connect to {name} ({ip}:{port}): {e}")
                 return False
-            conn = Connection(sock, FrameReader(sock), name, key, outgoing=True)
+            conn = Connection(sock, name, key, outgoing=True)
             self._register(conn)
             threading.Thread(
                 target=self.receive_loop, args=(conn,), name=f"chat-recv-{name}", daemon=True
@@ -119,11 +136,11 @@ class ChatManager:
 
         ip, port = conn.key
         if new:
-            self.ui.show_message(f"[*] Connected to {conn.name} ({ip}:{port})")
+            self.ui.print_line(f"[*] Connected to {conn.name} ({ip}:{port})")
         if unread or not new:
-            self.ui.show_message(f"[*] Switched to {conn.name} — {len(unread)} unread:")
+            self.ui.print_line(f"[*] Switched to {conn.name} — {len(unread)} unread:")
         for text in unread:
-            self.ui.show_message(f"[{conn.name}] {text}")
+            self.ui.print_line(f"[{conn.name}] {text}")
         return True
 
     def _register(self, conn):
@@ -132,10 +149,16 @@ class ChatManager:
             self.names[conn.key] = conn.name
             self.history.setdefault(conn.key, [])
 
-    def handle_incoming(self, sock, reader, name, key, first_text):
-        conn = Connection(sock, reader, name, key, outgoing=False)
+    # ------------------------------------------------------------------
+    # Nhận tin (chiều đến): tcp_receiver đã đọc header MSG đầu tiên rồi giao socket cho chat
+    # ------------------------------------------------------------------
+    def handle_incoming(self, sock, addr, length, args):
+        name, port = parse_sender(args)
+        text = read_msg_payload(sock, length)
+        sock.settimeout(None)
+        conn = Connection(sock, name, (addr[0], port), outgoing=False)
         self._register(conn)
-        self._on_message(conn, first_text)
+        self._on_message(conn, text)
         self.receive_loop(conn)
 
     def receive_loop(self, conn):
@@ -143,17 +166,18 @@ class ChatManager:
         reason = None
         try:
             while True:
-                frame = conn.reader.read_frame()
-                if frame is None:
+                header = recv_header(conn.sock)
+                if header is None:
                     break
-                if frame.cmd == "MSG":
-                    self._on_message(conn, frame.payload.decode(ENCODING, errors="replace"))
-                elif frame.cmd == "BYE":
+                cmd, length, args = header
+                if cmd == "MSG":
+                    self._on_message(conn, read_msg_payload(conn.sock, length))
+                elif cmd == "BYE":
                     bye = True
                     break
                 else:
-                    raise ProtocolError(f"unexpected {frame.cmd} frame on a chat connection")
-        except ProtocolError as e:
+                    raise ValueError(f"unexpected {cmd} frame on a chat connection")
+        except ValueError as e:
             reason = f"protocol error: {e}"
         except OSError as e:
             reason = str(e) or e.__class__.__name__
@@ -170,7 +194,7 @@ class ChatManager:
                 queue = self.pending.setdefault(conn.key, [])
                 queue.append(text)
                 line = f"[*] New message from {conn.name} ({len(queue)} unread)"
-        self.ui.show_message(line)
+        self.ui.print_line(line)
 
     def _on_closed(self, conn, bye, reason):
         if conn.closed_by_us:
@@ -188,14 +212,15 @@ class ChatManager:
             msg = f"[!] Connection to {conn.name} lost" + (f" ({reason})" if reason else "")
         if was_current:
             msg += " — back to main prompt (/list, /chat <name>)"
-        self.ui.show_message(msg)
+        self.ui.print_line(msg)
 
+    # ------------------------------------------------------------------
+    # Gửi tin / rời chat
+    # ------------------------------------------------------------------
     def send_text(self, text):
-        data = text.encode(ENCODING)
-        if len(data) > MAX_MSG:
-            self.ui.show_message(
-                f"[!] Message too long ({len(data)} bytes > {MAX_MSG} bytes) — not sent"
-            )
+        size = len(text.encode(ENCODING))
+        if size > MAX_MSG:
+            self.ui.print_line(f"[!] Message too long ({size} bytes > {MAX_MSG} bytes) — not sent")
             return False
         with self._lock:
             key = self.current
@@ -203,20 +228,20 @@ class ChatManager:
             if key is not None and conn is None:
                 self.current = None
         if key is None:
-            self.ui.show_message("[!] No chat selected — use /list then /chat <name|number>")
+            self.ui.print_line("[!] No chat selected — use /list then /chat <name|number>")
             return False
         if conn is None:
-            self.ui.show_message("[!] Not connected any more — use /chat <name> to reconnect")
+            self.ui.print_line("[!] Not connected any more — use /chat <name> to reconnect")
             return False
         try:
-            conn.send(encode_frame("MSG", data, self.my_name, self.my_port))
+            conn.send(encode_msg_frame(text, self.my_name, self.my_port))
         except OSError as e:
-            self.ui.show_message(f"[!] Failed to send to {conn.name}: {e}")
+            self.ui.print_line(f"[!] Failed to send to {conn.name}: {e}")
             conn.close(by_us=False)
             return False
         with self._lock:
             self.history.setdefault(conn.key, []).append((self.my_name, text))
-        self.ui.show_message(f"[{self.my_name}] {text}")
+        self.ui.print_line(f"[{self.my_name}] {text}")
         return True
 
     def leave(self):
@@ -225,11 +250,11 @@ class ChatManager:
             self.current = None
             conn = self.connections.pop(key, None) if key is not None else None
         if key is None:
-            self.ui.show_message("[!] You are not chatting with anyone")
+            self.ui.print_line("[!] You are not chatting with anyone")
             return
         if conn is not None:
             conn.close(send_bye=True)
-        self.ui.show_message(f"[*] Left the chat with {self.names.get(key, '?')}")
+        self.ui.print_line(f"[*] Left the chat with {self.names.get(key, '?')}")
 
     def close_all(self):
         with self._lock:
