@@ -1,16 +1,16 @@
 import socket
 import threading
 
-from protocol import *
-from ui import ConsoleUI
+from .protocol import *
+from .ui import ConsoleUI
 
 CONNECT_TIMEOUT = 5.0
 
 
 def parse_sender(args):
-    """MSG|<len>|<tên người gửi>|<cổng TCP người gửi> -> (tên, cổng)."""
+    """MSG|<size>|<sender_name>|<sender_port> -> (name, port)."""
     if len(args) != 2 or not args[1].isdigit() or not 1 <= int(args[1]) <= 65535:
-        raise ValueError(f"MSG header phải là MSG|<len>|<name>|<port>, nhận được {args!r}")
+        raise ValueError(f"MSG header phải là MSG|<size>|<sender_name>|<sender_port>, nhận được {args!r}")
     return args[0], int(args[1])
 
 
@@ -20,158 +20,157 @@ def read_msg_payload(sock: socket.socket, length: int) -> str:
     return recv_exact(sock, length).decode(ENCODING, errors="replace")
 
 
-class Connection:
-    """Một kết nối TCP chat 2 chiều với một peer."""
-
-    def __init__(self, sock, name, key, outgoing):
-        self.sock = sock
-        self.name = name
-        self.key = key
-        self.outgoing = outgoing
-        self.send_lock = threading.Lock()
-        self.closed = False
-        self.closed_by_us = False
-        self._close_lock = threading.Lock()
-
-    def send(self, data):
-        with self.send_lock:
-            self.sock.sendall(data)
-
-    def close(self, send_bye=False, by_us=True):
-        with self._close_lock:
-            if self.closed:
-                return
-            self.closed = True
-            self.closed_by_us = by_us
-        if send_bye:
-            try:
-                self.send(encode_bye_frame())
-            except OSError:
-                pass
-        try:
-            self.sock.shutdown(socket.SHUT_RDWR)
-        except OSError:
-            pass
-        try:
-            self.sock.close()
-        except OSError:
-            pass
-
-
 class ChatManager:
-    def __init__(self, my_name, my_port, ui: ConsoleUI, connections=None):
+    def __init__(
+        self,
+        my_name,
+        my_port,
+        ui: ConsoleUI,
+        peers: dict,
+        connections: dict,
+        state_lock: threading.Lock = None,
+    ):
         self.my_name = my_name
         self.my_port = my_port
         self.ui = ui
-        self._lock = threading.Lock()
-        # (ip, port) -> Connection; truyền dict chung với Discovery để nó gỡ peer đã offline
+        self._lock = state_lock or threading.Lock()
+
+        self.peers = {} if peers is None else peers
         self.connections = {} if connections is None else connections
+
         self.history = {}
         self.pending = {}
-        self.names = {}
+        self._send_locks = {}
         self.current = None
 
-    def _find_conn_locked(self, key, name=None):
-        conn = self.connections.get(key)
-        if conn is None and name is not None:
-            for c in self.connections.values():
-                if c.name == name and c.key[1] == key[1]:
-                    return c
-        return conn
+    def _peer_name_locked(self, peer_addr):
+        info = self.peers.get(peer_addr)
+        if info:
+            return info["name"]
+        return f"{peer_addr[0]}:{peer_addr[1]}"
 
-    def find_key_by_name(self, name):
+    def _find_addr_locked(self, addr, name=None):
+        if addr in self.connections:
+            return addr
+        if name is not None:
+            target_name = name.lower()
+            target_ip = addr[0] if isinstance(addr, tuple) else addr
+            for peer_addr, peer_info in self.peers.items():
+                if peer_info["name"].lower() == target_name and peer_addr[0] == target_ip:
+                    return peer_addr
+        return None
+
+    def find_peer_by_number(self, number):
+        index = int(number) - 1
         with self._lock:
-            for c in self.connections.values():
-                if c.name.lower() == name.lower():
-                    return c.key, c.name
+            sorted_peers = sorted(
+                self.peers.items(),
+                key=lambda item: (item[1]["name"].lower(), item[0][0], item[0][1]),
+            )
+        if not 0 <= index < len(sorted_peers):
+            self.ui.print_line("[!] Number is not valid, please try again")
+            return None
+        return sorted_peers[index]
+
+    def find_peer_by_name(self, name):
+        with self._lock:
+            for addr, info in self.peers.items():
+                if info["name"].lower() == name.lower():
+                    return addr, info
         return None
 
     def current_peer(self):
         with self._lock:
-            if self.current is None:
-                return None
-            return self.current, self.names.get(self.current, "?")
+            return self.current
 
-    def unread_count(self, key, name=None):
+    def unread_count(self, addr, name=None):
         with self._lock:
-            conn = self._find_conn_locked(key, name)
-            k = conn.key if conn else key
-            return len(self.pending.get(k, []))
+            conn_key = self._find_addr_locked(addr, name) or addr
+            return len(self.pending.get(conn_key, []))
 
-    def is_current(self, key, name=None):
+    def is_current(self, addr, name=None):
         with self._lock:
-            conn = self._find_conn_locked(key, name)
-            k = conn.key if conn else key
-            return self.current is not None and self.current == k
+            conn_key = self._find_addr_locked(addr, name) or addr
+            return self.current is not None and self.current == conn_key
 
-    # ------------------------------------------------------------------
-    # Mở kết nối chat (chiều đi)
-    # ------------------------------------------------------------------
-    def open_chat(self, key, name):
+    def open_chat(self, peer):
+        peer_addr, peer_info = peer
+        name = peer_info["name"]
+
         with self._lock:
-            conn = self._find_conn_locked(key, name)
-            already = conn is not None and conn.key == self.current
+            sock = self.connections.get(peer_addr) if peer_addr is not None else None
+            already = (sock is not None and peer_addr == self.current)
+
         if already:
-            self.ui.print_line(f"[*] Already chatting with {conn.name}")
+            self.ui.print_line(f"[*] Already chatting with {name}")
             return True
 
-        new = conn is None
+        new = sock is None
         if new:
-            ip, port = key
+            ip, port = peer_addr
             try:
                 sock = socket.create_connection((ip, port), timeout=CONNECT_TIMEOUT)
                 sock.settimeout(None)
             except OSError as e:
                 self.ui.print_line(f"[!] Cannot connect to {name} ({ip}:{port}): {e}")
                 return False
-            conn = Connection(sock, name, key, outgoing=True)
-            self._register(conn)
+
+            self._register(sock, peer_addr)
             threading.Thread(
-                target=self.receive_loop, args=(conn,), name=f"chat-recv-{name}", daemon=True
+                target=self.receive_loop,
+                args=(sock, peer_addr, name),
+                name=f"chat-recv-{name}",
+                daemon=True,
             ).start()
 
         with self._lock:
-            self.current = conn.key
-            unread = self.pending.pop(conn.key, [])
+            self.current = peer_addr
+            unread = self.pending.pop(peer_addr, [])
 
-        ip, port = conn.key
+        ip, port = peer_addr
         if new:
-            self.ui.print_line(f"[*] Connected to {conn.name} ({ip}:{port})")
+            self.ui.print_line(f"[*] Connected to {name} ({ip}:{port})")
         if unread or not new:
-            self.ui.print_line(f"[*] Switched to {conn.name} — {len(unread)} unread:")
+            self.ui.print_line(f"[*] Switched to {name} — {len(unread)} unread:")
         for text in unread:
-            self.ui.print_line(f"[{conn.name}] {text}")
+            self.ui.print_line(f"[{name}] {text}")
         return True
 
-    def _register(self, conn):
+    def _register(self, sock, peer_addr):
+        old_sock = None
         with self._lock:
-            self.connections[conn.key] = conn
-            self.names[conn.key] = conn.name
-            self.history.setdefault(conn.key, [])
+            existing = self.connections.get(peer_addr)
+            if existing is not None and existing is not sock:
+                old_sock = existing
+            self.connections[peer_addr] = sock
+            self._send_locks[peer_addr] = threading.Lock()
+            self.history.setdefault(peer_addr, [])
+        if old_sock is not None:
+            self._close_socket(old_sock, send_bye=False)
 
-    # ------------------------------------------------------------------
-    # Nhận tin (chiều đến): tcp_receiver đã đọc header MSG đầu tiên rồi giao socket cho chat
-    # ------------------------------------------------------------------
     def handle_incoming(self, sock, addr, length, args):
-        name, port = parse_sender(args)
+        peer_name, peer_port = parse_sender(args)
         text = read_msg_payload(sock, length)
         sock.settimeout(None)
-        conn = Connection(sock, name, (addr[0], port), outgoing=False)
-        self._register(conn)
-        self._on_message(conn, text)
-        self.receive_loop(conn)
+        peer_addr = (addr[0], peer_port)
+        self._register(sock, peer_addr)
+        self._on_message(peer_addr, peer_name, text)
+        self.receive_loop(sock, peer_addr, peer_name)
 
-    def receive_loop(self, conn):
+    def receive_loop(self, sock, peer_addr, peer_name):
         bye = False
         reason = None
         try:
             while True:
-                header = recv_header(conn.sock)
+                header = recv_header(sock)
                 if header is None:
                     break
                 cmd, length, args = header
                 if cmd == "MSG":
-                    self._on_message(conn, read_msg_payload(conn.sock, length))
+                    if len(args) >= 1 and args[0]:
+                        peer_name = args[0]
+                    text = read_msg_payload(sock, length)
+                    self._on_message(peer_addr, peer_name, text)
                 elif cmd == "BYE":
                     bye = True
                     break
@@ -180,86 +179,135 @@ class ChatManager:
         except ValueError as e:
             reason = f"protocol error: {e}"
         except OSError as e:
-            reason = str(e) or e.__class__.__name__
+            reason = str(e)
         finally:
-            conn.close(by_us=False)
-            self._on_closed(conn, bye, reason)
+            self._on_closed(sock, peer_addr, peer_name, bye, reason)
 
-    def _on_message(self, conn, text):
+    def _on_message(self, peer_addr, peer_name, text):
         with self._lock:
-            self.history.setdefault(conn.key, []).append((conn.name, text))
-            if self.current == conn.key:
-                line = f"[{conn.name}] {text}"
+            self.history.setdefault(peer_addr, []).append((peer_name, text))
+            if self.current == peer_addr:
+                line = f"[{peer_name}] {text}"
             else:
-                queue = self.pending.setdefault(conn.key, [])
+                queue = self.pending.setdefault(peer_addr, [])
                 queue.append(text)
-                line = f"[*] New message from {conn.name} ({len(queue)} unread)"
+                line = f"[*] New message from {peer_name} ({len(queue)} unread)"
         self.ui.print_line(line)
 
-    def _on_closed(self, conn, bye, reason):
-        if conn.closed_by_us:
-            return
+    def _on_closed(self, sock, peer_addr, peer_name, bye, reason):
+        self._close_socket(sock, send_bye=False)
         with self._lock:
-            if self.connections.get(conn.key) is not conn:
+            if self.connections.get(peer_addr) is not sock:
                 return
-            del self.connections[conn.key]
-            was_current = self.current == conn.key
+            del self.connections[peer_addr]
+            self._send_locks.pop(peer_addr, None)
+            was_current = (self.current == peer_addr)
             if was_current:
                 self.current = None
+
         if bye:
-            msg = f"[*] {conn.name} left the chat"
+            msg = f"[*] {peer_name} left the chat"
         else:
-            msg = f"[!] Connection to {conn.name} lost" + (f" ({reason})" if reason else "")
+            msg = f"[!] Connection to {peer_name} lost" + (f" ({reason})" if reason else "")
         if was_current:
             msg += " — back to main prompt (/list, /chat <name>)"
         self.ui.print_line(msg)
 
-    # ------------------------------------------------------------------
-    # Gửi tin / rời chat
-    # ------------------------------------------------------------------
+    def on_peer_offline(self, peer_addr):
+        with self._lock:
+            sock = self.connections.pop(peer_addr, None)
+            self._send_locks.pop(peer_addr, None)
+            if self.current == peer_addr:
+                self.current = None
+        if sock is not None:
+            self._close_socket(sock, send_bye=False)
+
+    def _close_socket(self, sock, send_bye=False, send_lock=None):
+        if sock is None:
+            return
+        if send_bye:
+            if send_lock is None:
+                send_lock = threading.Lock()
+            try:
+                with send_lock:
+                    sock.sendall(encode_bye_frame())
+            except OSError:
+                pass
+
+        try:
+            sock.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
+        try:
+            sock.close()
+        except OSError:
+            pass
+
     def send_text(self, text):
         size = len(text.encode(ENCODING))
         if size > MAX_MSG:
             self.ui.print_line(f"[!] Message too long ({size} bytes > {MAX_MSG} bytes) — not sent")
             return False
+
         with self._lock:
-            key = self.current
-            conn = self.connections.get(key) if key is not None else None
-            if key is not None and conn is None:
+            peer_addr = self.current
+            sock = self.connections.get(peer_addr) if peer_addr is not None else None
+            send_lock = self._send_locks.get(peer_addr) if peer_addr is not None else None
+            if sock is not None and send_lock is None:
+                send_lock = threading.Lock()
+                self._send_locks[peer_addr] = send_lock
+            if peer_addr is not None and sock is None:
                 self.current = None
-        if key is None:
+            peer_name = self._peer_name_locked(peer_addr) if peer_addr is not None else ""
+
+        if peer_addr is None:
             self.ui.print_line("[!] No chat selected — use /list then /chat <name|number>")
             return False
-        if conn is None:
+        if sock is None:
             self.ui.print_line("[!] Not connected any more — use /chat <name> to reconnect")
             return False
+
         try:
-            conn.send(encode_msg_frame(text, self.my_name, self.my_port))
+            with send_lock:
+                sock.sendall(encode_msg_frame(text, self.my_name, self.my_port))
         except OSError as e:
-            self.ui.print_line(f"[!] Failed to send to {conn.name}: {e}")
-            conn.close(by_us=False)
+            self.ui.print_line(f"[!] Failed to send to {peer_name}: {e}")
+            with self._lock:
+                if self.connections.get(peer_addr) is sock:
+                    del self.connections[peer_addr]
+                self._send_locks.pop(peer_addr, None)
+                if self.current == peer_addr:
+                    self.current = None
+            self._close_socket(sock, send_bye=False)
             return False
+
         with self._lock:
-            self.history.setdefault(conn.key, []).append((self.my_name, text))
+            self.history.setdefault(peer_addr, []).append((self.my_name, text))
         self.ui.print_line(f"[{self.my_name}] {text}")
         return True
 
     def leave(self):
         with self._lock:
-            key = self.current
+            peer_addr = self.current
             self.current = None
-            conn = self.connections.pop(key, None) if key is not None else None
-        if key is None:
+            sock = self.connections.pop(peer_addr, None) if peer_addr is not None else None
+            send_lock = self._send_locks.pop(peer_addr, None) if peer_addr is not None else None
+            peer_name = self._peer_name_locked(peer_addr) if peer_addr is not None else ""
+
+        if peer_addr is None:
             self.ui.print_line("[!] You are not chatting with anyone")
             return
-        if conn is not None:
-            conn.close(send_bye=True)
-        self.ui.print_line(f"[*] Left the chat with {self.names.get(key, '?')}")
+        self._close_socket(sock, send_bye=True, send_lock=send_lock)
+        self.ui.print_line(f"[*] Left the chat with {peer_name}")
 
     def close_all(self):
         with self._lock:
-            conns = list(self.connections.values())
+            connections = [
+                (peer_addr, peer_sock, self._send_locks.get(peer_addr))
+                for peer_addr, peer_sock in self.connections.items()
+            ]
             self.connections.clear()
+            self._send_locks.clear()
             self.current = None
-        for conn in conns:
-            conn.close(send_bye=True)
+        for _, sock, send_lock in connections:
+            self._close_socket(sock, send_bye=True, send_lock=send_lock)

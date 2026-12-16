@@ -3,8 +3,8 @@ import re
 import socket
 import threading
 
-from protocol import *
-from ui import ConsoleUI
+from .protocol import *
+from .ui import ConsoleUI
 
 DOWNLOAD_DIR = "downloads"
 PROGRESS_STEP = 10
@@ -20,22 +20,18 @@ _RESERVED_NAMES = {
 
 
 class FileTransferManager:
-    def __init__(self, name: str, tcp_port: int, ui: ConsoleUI, chat=None):
+    def __init__(self, name: str, tcp_port: int, ui: ConsoleUI, download_dir: str = DOWNLOAD_DIR):
         self.name = name
-        self.chat = chat  # ChatManager nhận các kết nối MSG
         self.tcp_port = tcp_port
+        self.download_dir = download_dir
         self.running = True
 
         self.ui = ui
         self.state_lock = threading.Lock()
         self.active_file_sockets = set()
-        self.server_socket = None
 
-        os.makedirs(DOWNLOAD_DIR, exist_ok=True)
+        os.makedirs(self.download_dir, exist_ok=True)
 
-    # ------------------------------------------------------------------
-    # Tiện ích làm sạch tên file & tạo file không trùng lặp
-    # ------------------------------------------------------------------
     @staticmethod
     def _sanitize_filename(raw_name: str):
         name = raw_name.replace("\\", "/").split("/")[-1]
@@ -49,23 +45,19 @@ class FileTransferManager:
             name = root[: 200 - len(ext)] + ext
         return name
 
-    @staticmethod
-    def _create_unique_file(filename: str):
-        os.makedirs(DOWNLOAD_DIR, exist_ok=True)
+    def _create_unique_file(self, filename: str):
+        os.makedirs(self.download_dir, exist_ok=True)
         root, ext = os.path.splitext(filename)
         idx = 0
         while True:
             candidate = filename if idx == 0 else f"{root}({idx}){ext}"
-            path = os.path.join(DOWNLOAD_DIR, candidate)
+            path = os.path.join(self.download_dir, candidate)
             try:
                 return path, open(path, "xb")
             except FileExistsError:
                 idx += 1
 
-    # ------------------------------------------------------------------
-    # Chiều gửi File (Chạy trên luồng nền riêng, không chặn chat)
-    # ------------------------------------------------------------------
-    def send_file_async(self, peer_key: tuple, peer_name: str, filepath: str):
+    def send_file(self, peer_key: tuple, peer_name: str, filepath: str):
         clean_path = filepath.strip().strip('"').strip("'")
         if not clean_path or not os.path.isfile(clean_path):
             self.ui.print_line(f"[!] File not found: {filepath}")
@@ -97,7 +89,7 @@ class FileTransferManager:
                 while sent < file_size:
                     chunk = f.read(min(CHUNK_SIZE, file_size - sent))
                     if not chunk:
-                        raise OSError("File bị thay đổi kích thước trong lúc gửi.")
+                        raise OSError("Error while sending file")
                     sock.sendall(chunk)
                     sent += len(chunk)
 
@@ -120,55 +112,7 @@ class FileTransferManager:
                 except OSError:
                     pass
 
-    # ------------------------------------------------------------------
-    # Chiều nhận File (Tách riêng phần phục vụ FILE từ TCP Server)
-    # ------------------------------------------------------------------
-
-
-    def _create_tcp_socket(self) -> socket.socket:
-        tcp_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        tcp_sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        tcp_sock.bind(("", self.tcp_port))
-        tcp_sock.listen(16)
-        tcp_sock.settimeout(1.0)
-        return tcp_sock
-
-    def tcp_acceptor(self, server_sock: socket.socket):
-        while self.running:
-            try:
-                conn, addr = server_sock.accept()
-            except socket.timeout:
-                continue
-            except OSError:
-                break
-            threading.Thread(
-                target=self.tcp_receiver, args=(conn, addr), daemon=True
-            ).start()
-
-    def tcp_receiver(self, conn: socket.socket, addr):
-        # Frame đầu tiên quyết định loại kết nối: FILE (1 file rồi đóng) hoặc MSG (phiên chat)
-        try:
-            header = recv_header(conn)
-            if header is None:
-                return
-            cmd, length, args = header
-            if cmd == "FILE":
-                if len(args) == 2:
-                    raw_filename, sender_name = args
-                    self._receive_file_stream(conn, sender_name, raw_filename, length)
-            elif cmd == "MSG" and self.chat is not None:
-                self.chat.handle_incoming(conn, addr, length, args)  # chạy vòng nhận chat đến khi đóng
-            # BYE ngay frame đầu: không có phiên nào, chỉ cần đóng
-        except (ConnectionError, ValueError, OSError) as e:
-            if self.running:
-                self.ui.print_line(f"[!] Rejected connection from {addr[0]}:{addr[1]}: {e}")
-        finally:
-            try:
-                conn.close()
-            except OSError:
-                pass
-
-    def _receive_file_stream(self, conn: socket.socket, sender: str, raw_filename: str, file_size: int):
+    def receive_file_stream(self, conn: socket.socket, sender: str, raw_filename: str, file_size: int):
         filename = self._sanitize_filename(raw_filename)
         if filename is None:
             self.ui.print_line(f"[!] Rejected file from {sender}: invalid file name")
@@ -194,7 +138,7 @@ class FileTransferManager:
                 while received < file_size:
                     chunk = conn.recv(min(CHUNK_SIZE, file_size - received))
                     if not chunk:
-                        raise ConnectionError("Mất kết nối giữa chừng khi đang nhận file.")
+                        raise ConnectionError("Connection error while receive file")
                     file.write(chunk)
                     received += len(chunk)
 
@@ -220,10 +164,6 @@ class FileTransferManager:
                 except OSError:
                     pass
 
-    def start(self):
-        self.server_socket = self._create_tcp_socket()
-        threading.Thread(target=self.tcp_acceptor, args=(self.server_socket,), daemon=True).start()
-
     def stop(self):
         self.running = False
         with self.state_lock:
@@ -237,11 +177,5 @@ class FileTransferManager:
                 pass
             try:
                 s.close()
-            except OSError:
-                pass
-
-        if self.server_socket is not None:
-            try:
-                self.server_socket.close()
             except OSError:
                 pass

@@ -1,29 +1,39 @@
-import argparse
 import socket
 import threading
 import time
 
-from protocol import *
-from ui import ConsoleUI
+from .protocol import *
+from .ui import ConsoleUI
 
-UDP_PORT = 9999
 
 class Discovery:
-    def __init__(self, name: str, tcp_port: int, bcast_addr: str, peers : dict, connections :dict, ui = ConsoleUI):
+    def __init__(
+        self,
+        name: str,
+        tcp_port: int,
+        udp_port: int,
+        bcast_addr: str,
+        status: str,
+        peers: dict,
+        connections: dict,
+        ui: ConsoleUI = None,
+        state_lock: threading.Lock = None,
+        on_peer_offline=None,
+    ):
         self.name = name
         self.tcp_port = tcp_port
-        self.udp_port = UDP_PORT
+        self.udp_port = udp_port
         self.bcast_addr = bcast_addr
-        self.status = "online"
+        self.status = status
         self.running = True
 
-        self.ui = ui
-        self.state_lock = threading.Lock()
+        self.ui = ui or ConsoleUI()
+        self.state_lock = state_lock or threading.Lock()
         self.wake_event = threading.Event()
+        self.on_peer_offline = on_peer_offline
 
-        # peers[(ip, tcp_port)] = {"name": str, "ip": str, "port": int, "status": str, "last_seen": float}
         self.peers = peers
-        self.connections = connections  # (ip, port) -> socket.socket (kết nối TCP 2 chiều dùng chung)
+        self.connections = connections
         self.udp_socket = None
 
     def _create_udp_socket(self) -> socket.socket:
@@ -81,18 +91,16 @@ class Discovery:
             now = time.monotonic()
 
             if packet["cmd"] == "HELLO":
-                notice = None
+                notify = None
                 with self.state_lock:
-                    existing = self.peers.get(peer_addr,None)
+                    existing = self.peers.get(peer_addr)
                     if existing is None:
-                        format = "" if packet["status"] == "online" else f" ({packet['status']})"
-                        notice = f"[*] {packet['name']} ({addr[0]}:{packet['port']}) is online{format}"
-
+                        badge = "" if packet["status"] == "online" else f" ({packet['status']})"
+                        notify = f"[*] {packet['name']} ({addr[0]}:{packet['port']}) is online{badge}"
                     elif existing["name"] != packet["name"]:
-                        notice = f"[*] {existing['name']} is now called {packet['name']}"
-
+                        notify = f"[*] {existing['name']} is now called {packet['name']}"
                     elif existing["status"] != packet["status"]:
-                        notice = f"[*] {packet['name']} is now {packet['status']}"
+                        notify = f"[*] {packet['name']} is now {packet['status']}"
 
                     self.peers[peer_addr] = {
                         "name": packet["name"],
@@ -101,8 +109,8 @@ class Discovery:
                         "status": packet["status"],
                         "last_seen": now,
                     }
-                if notice:
-                    self.ui.print_line(notice)
+                if notify:
+                    self.ui.print_line(notify)
 
             elif packet["cmd"] == "LEAVE":
                 left_name = None
@@ -111,45 +119,32 @@ class Discovery:
                     if info:
                         left_name = info["name"]
 
-                    # đóng kết nối socket cũ
-                    self.connections.pop(peer_addr, None)
-
                 if left_name:
+                    if self.on_peer_offline:
+                        self.on_peer_offline(peer_addr)
                     self.ui.print_line(f"[*] {left_name} is offline")
 
             self._cleanup_offline_peers()
 
     def _cleanup_offline_peers(self):
         now = time.monotonic()
-        offline_names = []
+        expired = []
 
         with self.state_lock:
             for peer_addr, info in list(self.peers.items()):
                 if now - info["last_seen"] > PEER_TIMEOUT:
-                    offline_names.append(info["name"])
-                    self.peers.pop(peer_addr,None)
+                    expired.append((peer_addr, info["name"]))
+                    self.peers.pop(peer_addr, None)
 
-                    # đóng kết nối socket cũ
-                    self.connections.pop(peer_addr, None)
-
-        for name in offline_names:
+        for peer_addr, name in expired:
+            if self.on_peer_offline:
+                self.on_peer_offline(peer_addr)
             self.ui.print_line(f"[*] {name} is offline (timeout)")
 
     def set_status(self, new_status: str):
-        if new_status not in ("online", "away"):
-            self.ui.print_line("[!] Usage: /status <online|away>")
-            return
         with self.state_lock:
             self.status = new_status
         self.wake_event.set()
-        self.ui.print_line(f"[*] Status changed to '{new_status}'.")
-
-    def get_online_peers(self):
-        with self.state_lock:
-            return sorted(
-                self.peers.items(),
-                key=lambda item: (item[1]["name"].lower(), item[0][0], item[0][1]),
-            )
 
     def start(self):
         self.udp_socket = self._create_udp_socket()

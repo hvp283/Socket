@@ -14,16 +14,16 @@ TCP_COMMANDS = ("MSG", "FILE", "BYE")
 def _check_field(value) -> str:
     text = str(value)
     if "|" in text or "\n" in text or "\r" in text:
-        raise ValueError(f"Trường dữ liệu không được chứa '|' hoặc xuống dòng: {text!r}")
+        raise ValueError(f"Field value must not contain '|' or newlines: {text!r}")
     return text
 
 
 # ------------------------------------------------------------------
-# Giao thức UDP (HELLO & LEAVE)
+# UDP Protocol (HELLO & LEAVE)
 # ------------------------------------------------------------------
 def make_hello_packet(name: str, tcp_port: int, status: str) -> bytes:
     if status not in STATUSES:
-        raise ValueError(f"Trạng thái không hợp lệ: {status}")
+        raise ValueError(f"Invalid status: {status}")
     return f"HELLO|{_check_field(name)}|{int(tcp_port)}|{status}".encode(ENCODING)
 
 
@@ -60,28 +60,30 @@ def parse_udp_packet(data: bytes):
 
     return {"cmd": cmd, "name": name, "port": port, "status": status}
 
+
 # ------------------------------------------------------------------
-# Giao thức TCP Framing (<CMD>|<LENGTH>|<ARGS...>\n<PAYLOAD>)
+# TCP Framing Protocol (<CMD>|<LENGTH>|<ARGS...>\n<PAYLOAD>)
 # ------------------------------------------------------------------
 def build_header(cmd: str, length: int, *args) -> bytes:
     if cmd not in TCP_COMMANDS:
-        raise ValueError(f"Lệnh TCP không hợp lệ: {cmd!r}")
+        raise ValueError(f"Invalid TCP command: {cmd!r}")
     fields = [cmd, str(int(length))] + [_check_field(a) for a in args]
     header = ("|".join(fields) + "\n").encode(ENCODING)
     if len(header) > MAX_HEADER:
-        raise ValueError("Header vượt quá 512 bytes.")
+        raise ValueError(f"Header exceeds {MAX_HEADER} bytes.")
     return header
 
 
 def encode_msg_frame(text: str, sender_name: str, sender_port: int) -> bytes:
     payload = text.encode(ENCODING)
-    if len(payload) > MAX_MSG:
-        raise ValueError(f"Tin nhắn vượt quá {MAX_MSG} bytes.")
-    return build_header("MSG", len(payload), sender_name, sender_port) + payload
+    payload_size = len(payload)
+    if payload_size > MAX_MSG:
+        raise ValueError(f"Message exceeds {MAX_MSG} bytes.")
+    return build_header("MSG", payload_size, sender_name, sender_port) + payload
 
 
-def encode_file_header(filename: str, file_size: int, sender_name: str) -> bytes:
-    return build_header("FILE", file_size, filename, sender_name)
+def encode_file_header(file_name: str, file_size: int, sender_name: str) -> bytes:
+    return build_header("FILE", file_size, sender_name, file_name)
 
 
 def encode_bye_frame() -> bytes:
@@ -89,37 +91,37 @@ def encode_bye_frame() -> bytes:
 
 
 def recv_header(sock: socket.socket):
-    """Đọc từng byte đến ký tự '\\n' để tách header mà không đọc lẹm sang payload."""
+    """Read byte-by-byte until '\\n' to extract the header without over-reading into the payload."""
     buf = bytearray()
     while True:
         ch = sock.recv(1)
         if not ch:
             if not buf:
-                return None  # Đối phương đóng kết nối sạch sẽ (EOF)
-            raise ConnectionError("Kết nối bị ngắt đột ngột khi đang đọc header.")
+                return None  # Peer closed the connection cleanly (EOF)
+            raise ConnectionError("Connection closed unexpectedly while reading header.")
         if ch == b"\n":
             break
         buf.extend(ch)
         if len(buf) > MAX_HEADER:
-            raise ValueError("Header vượt quá kích thước cho phép.")
+            raise ValueError("Header exceeds maximum allowed size.")
 
     line = buf.decode(ENCODING, errors="replace").rstrip("\r")
     parts = line.split("|")
     cmd = parts[0]
     if cmd not in TCP_COMMANDS or len(parts) < 2 or not parts[1].isdigit():
-        raise ValueError(f"Header sai định dạng: {line!r}")
+        raise ValueError(f"Malformed header: {line!r}")
 
     return cmd, int(parts[1]), parts[2:]
 
 
 def recv_exact(sock: socket.socket, num_bytes: int) -> bytes:
-    """Lặp recv() cho đến khi nhận đủ chính xác num_bytes."""
+    """Loop recv() until exactly num_bytes have been received."""
     chunks = []
     received = 0
     while received < num_bytes:
         chunk = sock.recv(min(CHUNK_SIZE, num_bytes - received))
         if not chunk:
-            raise ConnectionError("Kết nối bị ngắt trước khi nhận đủ dữ liệu.")
+            raise ConnectionError("Connection closed before receiving complete payload.")
         chunks.append(chunk)
         received += len(chunk)
     return b"".join(chunks)

@@ -31,10 +31,10 @@ class CommandHandler:
         try:
             return self._handle(line)
         except Exception as e:
-            self.ui.show_message(f"[!] Internal error: {e!r}")
+            self.ui.print_line(f"[!] Internal error: {e!r}")
             return True
 
-    def _handle(self, line):
+    def _handle(self, line: str):
         text = line.rstrip("\r\n")
         stripped = text.strip()
         if not stripped:
@@ -49,58 +49,68 @@ class CommandHandler:
         cmd, _, arg = stripped.partition(" ")
         func = self._commands.get(cmd.lower())
         if func is None:
-            self.ui.show_message(f"[!] Unknown command {cmd} — type /help")
+            self.ui.print_line(f"[!] Unknown command {cmd} — type /help")
             return True
         result = func(arg.strip())
         return result is not False
 
     def cmd_help(self, _arg):
         for line in HELP_TEXT.splitlines():
-            self.ui.show_message(line)
+            self.ui.print_line(line)
 
     def cmd_list(self, _arg):
-        peers = self.app.peers.list()
+        with self.app.state_lock:
+            peers = sorted(
+                self.app.peers.items(),
+                key=lambda item: (item[1]["name"].lower(), item[0][0], item[0][1]),
+            )
         if not peers:
-            self.ui.show_message("[*] No peers online yet (waiting for UDP broadcasts ...)")
+            self.ui.print_line("[*] No peers online yet (waiting for UDP broadcasts ...)")
             return
-        self.ui.show_message(f"[*] Online peers ({len(peers)}):")
-        width = max(len(p.name) for p in peers)
-        for i, p in enumerate(peers, 1):
+        self.ui.print_line(f"[*] Online peers ({len(peers)}):")
+
+        for i, (peer_addr, peer_info) in enumerate(peers, 1):
             notes = []
-            if self.app.chat.is_current(p.key, p.name):
+            if self.app.chat.is_current(peer_addr, peer_info["name"]):
                 notes.append("chatting")
-            unread = self.app.chat.unread_count(p.key, p.name)
+
+            unread = self.app.chat.unread_count(peer_addr, peer_info["name"])
             if unread:
                 notes.append(f"{unread} unread")
+
             note = f"  [{', '.join(notes)}]" if notes else ""
-            addr = f"({p.ip}:{p.port})"
-            self.ui.show_message(f"  {i}. {p.name:<{width}}  {addr:<23} {p.status}{note}")
+            addr = f"({peer_info['ip']}:{peer_info['port']})"
+            self.ui.print_line(f"  {i}. {peer_info['name']} | {addr} | {peer_info['status']}{note}")
 
     def cmd_chat(self, arg):
         if not arg:
-            self.ui.show_message("[!] Usage: /chat <name|number>   (see /list)")
+            self.ui.print_line("[!] Usage: /chat <name|number>   (see /list)")
             return
-        peer = self.app.peers.find(arg)
+
+        if arg.isdigit():
+            peer = self.app.chat.find_peer_by_number(arg)
+        else:
+            peer = self.app.chat.find_peer_by_name(arg)
+
         if peer is not None:
-            self.app.chat.open_chat(peer.key, peer.name)
+            self.app.chat.open_chat(peer)
             return
-        found = self.app.chat.find_key_by_name(arg)
-        if found is not None:
-            key, name = found
-            self.app.chat.open_chat(key, name)
-            return
-        self.ui.show_message(f"[!] No peer named or numbered '{arg}' — type /list")
+        self.ui.print_line(f"[!] No peer named or numbered '{arg}' — type /list")
 
     def cmd_send(self, arg):
         if not arg:
-            self.ui.show_message("[!] Usage: /send <file>")
+            self.ui.print_line("[!] Usage: /send <file>")
             return
-        cur = self.app.chat.current_peer()
-        if cur is None:
-            self.ui.show_message("[!] No chat selected — use /chat <name> first")
+        peer_key = self.app.chat.current_peer()
+        if peer_key is None:
+            self.ui.print_line("[!] No chat selected — use /chat <name> first")
             return
-        key, name = cur
-        self.app.files.send_file(arg, key, name)
+        with self.app.state_lock:
+            info = self.app.peers.get(peer_key)
+        if info is None:
+            self.ui.print_line("[!] Current chat partner is offline.")
+            return
+        self.app.files.send_file(peer_key, info["name"], arg)
 
     def cmd_leave(self, _arg):
         self.app.chat.leave()
@@ -108,11 +118,11 @@ class CommandHandler:
     def cmd_status(self, arg):
         arg = arg.lower()
         if arg not in STATUSES:
-            self.ui.show_message(f"[!] Usage: /status <{'|'.join(STATUSES)}>   (now: {self.app.status})")
+            self.ui.print_line(f"[!] Usage: /status <{'|'.join(STATUSES)}>   (now: {self.app.status})")
             return
         self.app.status = arg
-        self.app.discovery.announce_now()
-        self.ui.show_message(f"[*] Status set to {arg}")
+        self.app.discovery.set_status(arg)
+        self.ui.print_line(f"[*] Status changed to '{arg}'.")
 
     def cmd_quit(self, _arg):
         return False

@@ -1,29 +1,20 @@
-import sys
-
-from lanchat.app import App, StartupError, build_parser, parse_args
-from lanchat.console import ConsoleUI
+from lanchat.app import App, build_parser, parse_args
+from lanchat.ui import ConsoleUI
 
 
-def main(argv=None):
-    try:
-        sys.stdout.reconfigure(errors="replace")
-    except (AttributeError, ValueError):
-        pass
-    args = parse_args(build_parser(), argv)
-    app = App(args, ConsoleUI())
+def main():
+    parser = build_parser()
+    args = parse_args(parser)
+    ui = ConsoleUI()
+    app = App(args, ui)
+
     try:
         app.start()
-    except StartupError as e:
+    except Exception as e:
         print(f"[!] {e}")
-        return 1
-    try:
-        app.ui.run(app.commands.handle)
-    except KeyboardInterrupt:
-        pass
     finally:
         app.shutdown()
-    return 0
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    main()

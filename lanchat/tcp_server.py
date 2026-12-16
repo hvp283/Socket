@@ -1,52 +1,29 @@
-import os
 import socket
 import threading
 
-from .config import ENCODING, LISTEN_BACKLOG
-from .protocol import FrameReader, ProtocolError, parse_sender
-
-
-def make_listen_socket(host, port):
-    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    if os.name == "nt" and hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
-        s.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
-    else:
-        s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-    try:
-        s.bind((host, port))
-        s.listen(LISTEN_BACKLOG)
-    except OSError:
-        s.close()
-        raise
-    return s
+from .config import LISTEN_BACKLOG
+from .protocol import *
+from .ui import ConsoleUI
 
 
 class TcpServer:
-    def __init__(self, port, chat, files, ui, host=""):
-        self.host = host
-        self.port = port
+    def __init__(self, tcp_port, chat, files, ui: ConsoleUI):
+        self.tcp_port = tcp_port
         self.chat = chat
         self.files = files
         self.ui = ui
         self.sock = None
         self._stop = threading.Event()
 
-    def start(self):
-        self.sock = make_listen_socket(self.host, self.port)
-        self.sock.settimeout(1.0)
-        self.port = self.sock.getsockname()[1]
-        threading.Thread(target=self._accept_loop, name="tcp-acceptor", daemon=True).start()
-        return self.port
+    def _create_tcp_socket(self):
+        tcp_socket = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        tcp_socket.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        tcp_socket.bind(("", self.tcp_port))
+        tcp_socket.listen(LISTEN_BACKLOG)
+        tcp_socket.settimeout(1.0)
+        return tcp_socket
 
-    def stop(self):
-        self._stop.set()
-        if self.sock is not None:
-            try:
-                self.sock.close()
-            except OSError:
-                pass
-
-    def _accept_loop(self):
+    def tcp_acceptor(self):
         while not self._stop.is_set():
             try:
                 conn, addr = self.sock.accept()
@@ -56,33 +33,55 @@ class TcpServer:
                 if self._stop.is_set():
                     break
                 continue
-            conn.settimeout(None)
             threading.Thread(
-                target=self._handle, args=(conn, addr),
-                name=f"tcp-recv-{addr[0]}:{addr[1]}", daemon=True,
+                target=self.tcp_receiver,
+                args=(conn, addr),
+                daemon=True,
             ).start()
 
-    def _handle(self, sock, addr):
-        reader = FrameReader(sock)
+    def tcp_receiver(self, conn: socket.socket, addr):
         try:
-            frame = reader.read_frame()
-            if frame is None or frame.cmd == "BYE":
-                sock.close()
-            elif frame.cmd == "MSG":
-                name, port = parse_sender(frame.args)
-                text = frame.payload.decode(ENCODING, errors="replace")
-                self.chat.handle_incoming(sock, reader, name, (addr[0], port), text)
+            header = recv_header(conn)
+            if header is None:
+                conn.close()
+                return
+
+            cmd, length, args = header
+            if cmd == "BYE":
+                conn.close()
+            elif cmd == "MSG":
+                self.chat.handle_incoming(conn, addr, length, args)
+            elif cmd == "FILE":
+                if len(args) != 2:
+                    raise ValueError("FILE header must be FILE|<size>|<sender_name>|<file_name>")
+                sender_name, file_name = args
+                try:
+                    self.files.receive_file_stream(conn, sender_name, file_name, length)
+                finally:
+                    try:
+                        conn.close()
+                    except OSError:
+                        pass
             else:
-                if len(frame.args) != 2:
-                    raise ProtocolError("FILE header must be FILE|<size>|<filename>|<name>")
-                filename, name = frame.args
-                self.files.receive(sock, reader, name, filename, frame.length)
-        except ProtocolError as e:
-            sock.close()
-            if not self._stop.is_set():
-                self.ui.show_message(f"[!] Rejected connection from {addr[0]}:{addr[1]}: {e}")
-        except OSError:
-            sock.close()
+                raise ValueError(f"Unknown command {cmd}")
         except Exception as e:
-            self.ui.show_message(f"[!] Error on connection from {addr[0]}:{addr[1]}: {e}")
-            sock.close()
+            try:
+                conn.close()
+            except OSError:
+                pass
+            if not self._stop.is_set():
+                self.ui.print_line(f"[!] Rejected connection from {addr[0]}:{addr[1]}: {e}")
+
+    def start(self):
+        self.sock = self._create_tcp_socket()
+        threading.Thread(
+            target=self.tcp_acceptor, name="tcp-acceptor", daemon=True
+        ).start()
+
+    def stop(self):
+        self._stop.set()
+        if self.sock is not None:
+            try:
+                self.sock.close()
+            except OSError:
+                pass
