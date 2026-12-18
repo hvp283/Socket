@@ -2,7 +2,7 @@ import socket
 import threading
 import time
 
-from .config import BROADCAST_INTERVAL, MAX_UDP_SIZE, PEER_TIMEOUT, UDP_RECV_TIMEOUT
+from .config import BROADCAST_INTERVAL, DEFAULT_BCAST, MAX_UDP_SIZE, PEER_TIMEOUT, UDP_RECV_TIMEOUT
 from .protocol import make_hello_packet, make_leave_packet, parse_udp_packet
 from .ui import ConsoleUI
 
@@ -15,6 +15,15 @@ def is_local_ip(ip: str) -> bool:
         return True
     except OSError:
         return False
+
+
+def local_ipv4s():
+    """IPv4 address of every network card, read again each time so Wi-Fi changes are picked up."""
+    try:
+        ips = socket.gethostbyname_ex(socket.gethostname())[2]
+    except OSError:
+        return []
+    return [ip for ip in ips if not ip.startswith("127.")]
 
 
 class Discovery:
@@ -61,13 +70,39 @@ class Discovery:
         udp_sock.settimeout(UDP_RECV_TIMEOUT)
         return udp_sock
 
-    def _is_self(self, packet, ip):
-        if packet["name"] != self.name or packet["port"] != self.tcp_port:
-            return False
-        # same name+port on another machine is a different peer
+    def _is_local(self, ip):
         if ip not in self._local_ips:
             self._local_ips[ip] = is_local_ip(ip)
         return self._local_ips[ip]
+
+    def _is_self(self, packet, ip):
+        # same name+port on another machine is a different peer
+        return packet["name"] == self.name and packet["port"] == self.tcp_port and self._is_local(ip)
+
+    def _broadcast(self, udp_sock: socket.socket, packet: bytes):
+        """Send packet to every network card.
+
+        Windows sends 255.255.255.255 out of only one card (the highest priority one, which
+        may be a VMware/VPN/loopback adapter), so a socket bound to each card's IP is used
+        to make it leave through that card. An explicit --bcast is sent as given.
+        Copies from this machine arrive once per card; the listener folds them into 127.0.0.1.
+        shortcut: a remote machine with two cards on the same LAN shows up twice in /list;
+        de-duplicate by name+port if that ever matters.
+        """
+        target = (self.bcast_addr, self.udp_port)
+        sources = local_ipv4s() if self.bcast_addr == DEFAULT_BCAST else []
+        sent = 0
+        for ip in sources:
+            try:
+                with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+                    s.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+                    s.bind((ip, 0))
+                    s.sendto(packet, target)
+                sent += 1
+            except OSError:
+                pass  # this card is down or just changed address; the others still get it
+        if not sent:
+            udp_sock.sendto(packet, target)  # raises if this fails too, so the caller reports it
 
     def udp_broadcaster(self, udp_sock: socket.socket):
         failing = False
@@ -76,7 +111,7 @@ class Discovery:
                 current_status = self.status
             try:
                 packet = make_hello_packet(self.name, self.tcp_port, current_status)
-                udp_sock.sendto(packet, (self.bcast_addr, self.udp_port))
+                self._broadcast(udp_sock, packet)
                 if failing:
                     failing = False
                     self.ui.print_line("[*] UDP broadcast works again")
@@ -92,7 +127,7 @@ class Discovery:
         packet = make_leave_packet(self.name, self.tcp_port)
         for _ in range(2):
             try:
-                udp_sock.sendto(packet, (self.bcast_addr, self.udp_port))
+                self._broadcast(udp_sock, packet)
             except OSError:
                 pass
 
@@ -115,7 +150,9 @@ class Discovery:
             if self._is_self(packet, addr[0]):
                 continue
 
-            peer_addr = (addr[0], packet["port"])
+            # another instance on this machine: its HELLO comes in once per card, keep one entry
+            ip = "127.0.0.1" if self._is_local(addr[0]) else addr[0]
+            peer_addr = (ip, packet["port"])
             now = time.monotonic()
 
             if packet["cmd"] == "HELLO":
@@ -124,7 +161,7 @@ class Discovery:
                     existing = self.peers.get(peer_addr)
                     if existing is None:
                         badge = "" if packet["status"] == "online" else f" ({packet['status']})"
-                        notify = f"[*] {packet['name']} ({addr[0]}:{packet['port']}) is online{badge}"
+                        notify = f"[*] {packet['name']} ({ip}:{packet['port']}) is online{badge}"
                     elif existing["name"] != packet["name"]:
                         notify = f"[*] {existing['name']} is now called {packet['name']}"
                     elif existing["status"] != packet["status"]:
@@ -132,7 +169,7 @@ class Discovery:
 
                     self.peers[peer_addr] = {
                         "name": packet["name"],
-                        "ip": addr[0],
+                        "ip": ip,
                         "port": packet["port"],
                         "status": packet["status"],
                         "last_seen": now,

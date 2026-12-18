@@ -36,7 +36,7 @@ python lanchat.py --name Phong --port 5001 --bcast 127.255.255.255
 | `--name` | bắt buộc | Tên hiển thị |
 | `--port` | 5000 | Cổng TCP lắng nghe |
 | `--udp-port` (hoặc `--udp_port`) | 9999 | Cổng UDP discovery, mọi máy phải giống nhau |
-| `--bcast` | 255.255.255.255 | Địa chỉ broadcast. Máy có nhiều card mạng (VMware, VPN, Ethernet) thì nên dùng địa chỉ broadcast của mạng LAN, ví dụ `192.168.1.255`, vì `255.255.255.255` có thể đi ra nhầm card |
+| `--bcast` | 255.255.255.255 | Địa chỉ broadcast. Mặc định app gửi `HELLO` ra **mọi** card mạng (Wi-Fi, Ethernet, VMware...), nên máy nhiều card không cần chỉnh. Chỉ đặt khi muốn giới hạn vào một mạng, ví dụ `192.168.1.255` |
 | `--downloads` | `downloads` | Thư mục lưu file nhận được |
 
 ## Lệnh
@@ -56,7 +56,7 @@ python lanchat.py --name Phong --port 5001 --bcast 127.255.255.255
 **UDP**: mỗi datagram là một dòng văn bản.
 
 ```text
-HELLO|<name>|<tcp_port>|<status>     gửi mỗi 3 giây; im lặng quá 10 giây = offline
+HELLO|<name>|<tcp_port>|<status>     gửi mỗi 3 giây ra từng card mạng; im lặng quá 10 giây = offline
 LEAVE|<name>|<tcp_port>              gửi khi thoát
 ```
 

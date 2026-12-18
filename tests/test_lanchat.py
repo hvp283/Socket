@@ -108,11 +108,11 @@ class ProtocolTests(unittest.TestCase):
 
 
 class Node:
-    def __init__(self, name, tmp, udp_port):
+    def __init__(self, name, tmp, udp_port, bcast=BCAST):
         self.ui = FakeUI()
         self.port = next(_ports)
         args = argparse.Namespace(
-            name=name, tcp_port=self.port, udp_port=udp_port, bcast=BCAST,
+            name=name, tcp_port=self.port, udp_port=udp_port, bcast=bcast,
             downloads=os.path.join(tmp, name),
         )
         self.app = App(args, self.ui)
@@ -123,6 +123,26 @@ class Node:
 
     def cmd(self, line):
         return self.app.commands.handle(line)
+
+
+class DefaultBroadcastTest(unittest.TestCase):
+    def test_every_card_and_one_entry_per_local_peer(self):
+        """No --bcast: HELLO goes out of every card; another instance here is listed once."""
+        tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+        self.addCleanup(tmp.cleanup)
+        udp = next(_ports)
+        a = Node("Phong", tmp.name, udp, bcast="255.255.255.255")
+        b = Node("Phúc", tmp.name, udp, bcast="255.255.255.255")
+        self.addCleanup(a.app.shutdown)
+        self.addCleanup(b.app.shutdown)
+        self.assertTrue(wait_for(lambda: b.key in a.app.peers and a.key in b.app.peers))
+        time.sleep(3.5)  # one more round, so every card's copy has arrived
+        self.assertEqual(list(a.app.peers), [b.key])
+        a.cmd("/chat Phúc")
+        a.cmd("qua mọi card")
+        self.assertTrue(wait_for(lambda: b.ui.has("New message from Phong")))
+        b.cmd("/chat Phong")
+        self.assertTrue(b.ui.has("[Phong] qua mọi card"))
 
 
 class NetworkTests(unittest.TestCase):
