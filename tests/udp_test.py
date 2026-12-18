@@ -7,7 +7,7 @@ import time
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from lanchat.protocol import build_hello, parse_udp
+from lanchat.protocol import make_hello_packet as build_hello, parse_udp_packet as parse_udp
 
 
 def make_socket(port):
