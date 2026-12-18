@@ -26,7 +26,7 @@ class CommandHandler:
             "/quit": self.cmd_quit,
             "/exit": self.cmd_quit,
         }
-        self._last_list = None  # what the last /list showed, so /chat <n> means that row
+        self._last_list = None  
 
     def handle(self, line):
         try:
@@ -91,10 +91,9 @@ class CommandHandler:
         if not arg:
             self.ui.print_line("[!] Usage: /chat <name|number>   (see /list)")
             return
-
-        # a name first: a peer may be called "123"
+        
         peer = self.app.chat.find_peer_by_name(arg)
-        if peer is None and arg.isascii() and arg.isdigit():
+        if peer is None and arg.isdigit():
             rows = self._last_list if self._last_list is not None else self._sorted_peers()
             index = int(arg) - 1
             if 0 <= index < len(rows):
@@ -113,8 +112,6 @@ class CommandHandler:
         if peer_key is None:
             self.ui.print_line("[!] No chat selected — use /chat <name> first")
             return
-        # not checked against the UDP list: a peer we chat with may never have been heard by UDP;
-        # if they are really gone the connect fails within CONNECT_TIMEOUT and says so
         self.app.files.send_file(peer_key, self.app.chat.peer_name(peer_key), arg)
 
     def cmd_leave(self, _arg):

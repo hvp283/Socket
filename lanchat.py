@@ -9,7 +9,7 @@ def main():
     try:
         app = App(args, ui)
     except OSError as e:
-        print(f"[!] Cannot start: {e}")  # e.g. downloads folder cannot be created
+        print(f"[!] Cannot start: {e}") 
         return
 
     try:

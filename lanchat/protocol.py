@@ -1,15 +1,7 @@
 import socket
-
-from .config import CHUNK_SIZE, ENCODING, MAX_HEADER, MAX_MSG, STATUSES
+from .config import *
 
 TCP_COMMANDS = ("MSG", "FILE", "BYE")
-FILE_ACK = b"OK\n"  # receiver -> sender after the whole file is saved
-
-
-def is_number(text: str) -> bool:
-    # isdigit() alone accepts '²', which int() then rejects
-    return text.isascii() and text.isdigit()
-
 
 def _check_field(value) -> str:
     text = str(value)
@@ -17,10 +9,10 @@ def _check_field(value) -> str:
         raise ValueError(f"Field value must not contain '|' or newlines: {text!r}")
     return text
 
+# ----------------------------------------------------------
+# Gói tin giao thức UDP (HELLO | LEAVE)
+# ----------------------------------------------------------
 
-# ------------------------------------------------------------------
-# UDP Protocol (HELLO & LEAVE)
-# ------------------------------------------------------------------
 def make_hello_packet(name: str, tcp_port: int, status: str) -> bytes:
     if status not in STATUSES:
         raise ValueError(f"Invalid status: {status}")
@@ -52,7 +44,7 @@ def parse_udp_packet(data: bytes):
         return None
 
     name, port_str = parts[1].strip(), parts[2]
-    if not name or not is_number(port_str):
+    if not name or not port_str.isdigit():
         return None
     port = int(port_str)
     if not (1 <= port <= 65535):
@@ -60,10 +52,10 @@ def parse_udp_packet(data: bytes):
 
     return {"cmd": cmd, "name": name, "port": port, "status": status}
 
+# ----------------------------------------------------------
+# Gói tin giao thức TCP (<CMD>|<LENGTH>|<ARGS...>\n<PAYLOAD>)
+# ----------------------------------------------------------
 
-# ------------------------------------------------------------------
-# TCP Framing Protocol (<CMD>|<LENGTH>|<ARGS...>\n<PAYLOAD>)
-# ------------------------------------------------------------------
 def build_header(cmd: str, length: int, *args) -> bytes:
     if cmd not in TCP_COMMANDS:
         raise ValueError(f"Invalid TCP command: {cmd!r}")
@@ -89,15 +81,18 @@ def encode_file_header(file_name: str, file_size: int, sender_name: str) -> byte
 def encode_bye_frame() -> bytes:
     return build_header("BYE", 0)
 
+# ----------------------------
+# Cơ chế đọc header và payload
+# ----------------------------
 
 def recv_header(sock: socket.socket):
-    """Read byte-by-byte until '\\n' to extract the header without over-reading into the payload."""
+    """Đọc từng byte 1 đến \n để lấy header"""
     buf = bytearray()
     while True:
         ch = sock.recv(1)
         if not ch:
             if not buf:
-                return None  # Peer closed the connection cleanly (EOF)
+                return None 
             raise ConnectionError("Connection closed unexpectedly while reading header.")
         if ch == b"\n":
             break
@@ -108,14 +103,14 @@ def recv_header(sock: socket.socket):
     line = buf.decode(ENCODING, errors="replace").rstrip("\r")
     parts = line.split("|")
     cmd = parts[0]
-    if cmd not in TCP_COMMANDS or len(parts) < 2 or not is_number(parts[1]):
+    if cmd not in TCP_COMMANDS or len(parts) < 2 or not parts[1].isdigit():
         raise ValueError(f"Malformed header: {line!r}")
 
     return cmd, int(parts[1]), parts[2:]
 
 
 def recv_exact(sock: socket.socket, num_bytes: int) -> bytes:
-    """Loop recv() until exactly num_bytes have been received."""
+    """Đọc payload ứng với số lượng byte nhận được"""
     chunks = []
     received = 0
     while received < num_bytes:

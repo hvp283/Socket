@@ -11,13 +11,13 @@ from .ui import ConsoleUI
 def parse_sender(args):
     """MSG|<size>|<sender_name>|<sender_port> -> (name, port)."""
     if len(args) != 2 or not args[1].isdigit() or not 1 <= int(args[1]) <= 65535:
-        raise ValueError(f"MSG header phải là MSG|<size>|<sender_name>|<sender_port>, nhận được {args!r}")
+        raise ValueError(f"Erro message frame protocol, received {args!r}")
     return args[0], int(args[1])
 
 
 def read_msg_payload(sock: socket.socket, length: int) -> str:
     if length > MAX_MSG:
-        raise ValueError(f"Tin nhắn vượt quá {MAX_MSG} bytes.")
+        raise ValueError(f"Message exceeded {MAX_MSG} bytes.")
     return recv_exact(sock, length).decode(ENCODING, errors="replace")
 
 
@@ -51,11 +51,12 @@ class ChatManager:
         self.history = {}
         self.pending = {}
         self._send_locks = {}
-        self._sent_on = set()  # sockets we already sent a message on
-        self.names = {}  # peer_addr -> last known name, also for peers not in the UDP list
+        self._sent_on = set()  # các sockets mà chương trình đang có
+        self.names = {}  # (ip,port) -> tên user 
         self.current = None
 
     def _peer_name_locked(self, peer_addr):
+        """Lấy tên người dùng qua biến names: trả về địa chỉ nếu không có"""
         info = self.peers.get(peer_addr)
         if info:
             return info["name"]
@@ -82,7 +83,6 @@ class ChatManager:
             for addr, info in self.peers.items():
                 if info["name"].lower() == target:
                     return addr, info
-            # someone who messaged us but whose HELLO never arrived (e.g. broadcast blocked)
             for addr in list(self.connections) + list(self.pending):
                 known = self.names.get(addr)
                 if known and known.lower() == target:
@@ -219,7 +219,6 @@ class ChatManager:
             if mapped is not sock:
                 if not (bye and mapped is not None):
                     return
-                # BYE on a superseded connection: the peer left, so end the one we use too
                 self._close_socket(mapped, send_bye=False)
             del self.connections[peer_addr]
             self._send_locks.pop(peer_addr, None)
@@ -236,6 +235,7 @@ class ChatManager:
         self.ui.print_line(msg)
 
     def on_peer_offline(self, peer_addr):
+        """Hàm hỗ trợ UDP discovery """
         with self._lock:
             sock = self.connections.pop(peer_addr, None)
             self._send_locks.pop(peer_addr, None)

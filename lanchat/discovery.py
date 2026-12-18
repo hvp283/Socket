@@ -8,7 +8,7 @@ from .ui import ConsoleUI
 
 
 def is_local_ip(ip: str) -> bool:
-    """True if ip belongs to this machine: only a local address can be bound."""
+    """Trả về đúng nếu ip đó thuộc máy này"""
     try:
         with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
             s.bind((ip, 0))
@@ -18,7 +18,7 @@ def is_local_ip(ip: str) -> bool:
 
 
 def local_ipv4s():
-    """IPv4 address of every network card, read again each time so Wi-Fi changes are picked up."""
+    """Lấy mọi địa chỉ ipv4 trừ địa chỉ loopback"""
     try:
         ips = socket.gethostbyname_ex(socket.gethostname())[2]
     except OSError:
@@ -71,24 +71,17 @@ class Discovery:
         return udp_sock
 
     def _is_local(self, ip):
+        """Kiểm tra ip đó có phải là trên máy không"""
         if ip not in self._local_ips:
             self._local_ips[ip] = is_local_ip(ip)
         return self._local_ips[ip]
 
     def _is_self(self, packet, ip):
-        # same name+port on another machine is a different peer
+        """Kiểm tra gói gửi trùng tới máy bản thân gửi"""
         return packet["name"] == self.name and packet["port"] == self.tcp_port and self._is_local(ip)
 
     def _broadcast(self, udp_sock: socket.socket, packet: bytes):
-        """Send packet to every network card.
-
-        Windows sends 255.255.255.255 out of only one card (the highest priority one, which
-        may be a VMware/VPN/loopback adapter), so a socket bound to each card's IP is used
-        to make it leave through that card. An explicit --bcast is sent as given.
-        Copies from this machine arrive once per card; the listener folds them into 127.0.0.1.
-        shortcut: a remote machine with two cards on the same LAN shows up twice in /list;
-        de-duplicate by name+port if that ever matters.
-        """
+        """Gửi gói tin tới mọi card mạng"""
         target = (self.bcast_addr, self.udp_port)
         sources = local_ipv4s() if self.bcast_addr == DEFAULT_BCAST else []
         sent = 0
@@ -100,24 +93,19 @@ class Discovery:
                     s.sendto(packet, target)
                 sent += 1
             except OSError:
-                pass  # this card is down or just changed address; the others still get it
+                pass
         if not sent:
-            udp_sock.sendto(packet, target)  # raises if this fails too, so the caller reports it
+            udp_sock.sendto(packet, target)
 
     def udp_broadcaster(self, udp_sock: socket.socket):
-        failing = False
         while self.running:
             with self.state_lock:
                 current_status = self.status
             try:
                 packet = make_hello_packet(self.name, self.tcp_port, current_status)
                 self._broadcast(udp_sock, packet)
-                if failing:
-                    failing = False
-                    self.ui.print_line("[*] UDP broadcast works again")
             except OSError as e:
-                if self.running and not failing:
-                    failing = True  # report once, not every few seconds
+                if self.running:
                     self.ui.print_line(f"[!] UDP broadcast error: {e}")
 
             self.wake_event.wait(BROADCAST_INTERVAL)
@@ -139,9 +127,6 @@ class Discovery:
                 self._cleanup_offline_peers()
                 continue
             except OSError:
-                # Windows raises for oversized datagrams (WSAEMSGSIZE): skip it, keep listening
-                if not self.running:
-                    break
                 continue
 
             packet = parse_udp_packet(data)
@@ -150,7 +135,6 @@ class Discovery:
             if self._is_self(packet, addr[0]):
                 continue
 
-            # another instance on this machine: its HELLO comes in once per card, keep one entry
             ip = "127.0.0.1" if self._is_local(addr[0]) else addr[0]
             peer_addr = (ip, packet["port"])
             now = time.monotonic()
@@ -201,7 +185,6 @@ class Discovery:
                     expired.append((peer_addr, info["name"]))
                     self.peers.pop(peer_addr, None)
 
-        # an open chat connection is kept: lost HELLOs do not mean the TCP link is dead
         for peer_addr, name in expired:
             self.ui.print_line(f"[*] {name} is offline (timeout)")
 

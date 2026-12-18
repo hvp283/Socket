@@ -17,7 +17,6 @@ class TcpServer:
 
     def _create_tcp_socket(self):
         tcp_socket = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        # On Windows SO_REUSEADDR lets a 2nd instance bind the same port silently
         reuse = getattr(socket, "SO_EXCLUSIVEADDRUSE", socket.SO_REUSEADDR)
         tcp_socket.setsockopt(socket.SOL_SOCKET, reuse, 1)
         try:

@@ -27,7 +27,6 @@ def build_parser():
     )
     parser.add_argument(
         "--tcp_port",
-        "--port",
         dest="tcp_port",
         type=int,
         default=DEFAULT_TCP_PORT,
@@ -35,7 +34,6 @@ def build_parser():
     )
     parser.add_argument(
         "--udp_port",
-        "--udp-port",
         dest="udp_port",
         type=int,
         default=DEFAULT_UDP_PORT,
