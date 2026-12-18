@@ -35,6 +35,8 @@ def build_parser():
     )
     parser.add_argument(
         "--udp_port",
+        "--udp-port",
+        dest="udp_port",
         type=int,
         default=DEFAULT_UDP_PORT,
         help=f"UDP discovery port, same for every peer (default {DEFAULT_UDP_PORT})",

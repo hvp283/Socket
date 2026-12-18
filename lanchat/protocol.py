@@ -1,14 +1,14 @@
 import socket
 
-UDP_PORT = 9999
-DISCOVERY_INTERVAL = 3.0
-PEER_TIMEOUT = 10.0
-CHUNK_SIZE = 65536
-MAX_HEADER = 512
-MAX_MSG = 65536
-ENCODING = "utf-8"
-STATUSES = ("online", "away")
+from .config import CHUNK_SIZE, ENCODING, MAX_HEADER, MAX_MSG, STATUSES
+
 TCP_COMMANDS = ("MSG", "FILE", "BYE")
+FILE_ACK = b"OK\n"  # receiver -> sender after the whole file is saved
+
+
+def is_number(text: str) -> bool:
+    # isdigit() alone accepts '²', which int() then rejects
+    return text.isascii() and text.isdigit()
 
 
 def _check_field(value) -> str:
@@ -52,7 +52,7 @@ def parse_udp_packet(data: bytes):
         return None
 
     name, port_str = parts[1].strip(), parts[2]
-    if not name or not port_str.isdigit():
+    if not name or not is_number(port_str):
         return None
     port = int(port_str)
     if not (1 <= port <= 65535):
@@ -108,7 +108,7 @@ def recv_header(sock: socket.socket):
     line = buf.decode(ENCODING, errors="replace").rstrip("\r")
     parts = line.split("|")
     cmd = parts[0]
-    if cmd not in TCP_COMMANDS or len(parts) < 2 or not parts[1].isdigit():
+    if cmd not in TCP_COMMANDS or len(parts) < 2 or not is_number(parts[1]):
         raise ValueError(f"Malformed header: {line!r}")
 
     return cmd, int(parts[1]), parts[2:]

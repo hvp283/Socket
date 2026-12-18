@@ -2,8 +2,19 @@ import socket
 import threading
 import time
 
-from .protocol import *
+from .config import BROADCAST_INTERVAL, MAX_UDP_SIZE, PEER_TIMEOUT, UDP_RECV_TIMEOUT
+from .protocol import make_hello_packet, make_leave_packet, parse_udp_packet
 from .ui import ConsoleUI
+
+
+def is_local_ip(ip: str) -> bool:
+    """True if ip belongs to this machine: only a local address can be bound."""
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+            s.bind((ip, 0))
+        return True
+    except OSError:
+        return False
 
 
 class Discovery:
@@ -35,6 +46,7 @@ class Discovery:
         self.peers = peers
         self.connections = connections
         self.udp_socket = None
+        self._local_ips = {}
 
     def _create_udp_socket(self) -> socket.socket:
         udp_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
@@ -46,21 +58,34 @@ class Discovery:
                 pass
         udp_sock.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
         udp_sock.bind(("", self.udp_port))
-        udp_sock.settimeout(1.0)
+        udp_sock.settimeout(UDP_RECV_TIMEOUT)
         return udp_sock
 
+    def _is_self(self, packet, ip):
+        if packet["name"] != self.name or packet["port"] != self.tcp_port:
+            return False
+        # same name+port on another machine is a different peer
+        if ip not in self._local_ips:
+            self._local_ips[ip] = is_local_ip(ip)
+        return self._local_ips[ip]
+
     def udp_broadcaster(self, udp_sock: socket.socket):
+        failing = False
         while self.running:
             with self.state_lock:
                 current_status = self.status
             try:
                 packet = make_hello_packet(self.name, self.tcp_port, current_status)
                 udp_sock.sendto(packet, (self.bcast_addr, self.udp_port))
+                if failing:
+                    failing = False
+                    self.ui.print_line("[*] UDP broadcast works again")
             except OSError as e:
-                if self.running:
+                if self.running and not failing:
+                    failing = True  # report once, not every few seconds
                     self.ui.print_line(f"[!] UDP broadcast error: {e}")
 
-            self.wake_event.wait(DISCOVERY_INTERVAL)
+            self.wake_event.wait(BROADCAST_INTERVAL)
             self.wake_event.clear()
 
     def _send_udp_leave(self, udp_sock: socket.socket):
@@ -74,17 +99,20 @@ class Discovery:
     def udp_listener(self, udp_sock: socket.socket):
         while self.running:
             try:
-                data, addr = udp_sock.recvfrom(1024)
+                data, addr = udp_sock.recvfrom(MAX_UDP_SIZE)
             except socket.timeout:
                 self._cleanup_offline_peers()
                 continue
             except OSError:
-                break
+                # Windows raises for oversized datagrams (WSAEMSGSIZE): skip it, keep listening
+                if not self.running:
+                    break
+                continue
 
             packet = parse_udp_packet(data)
             if not packet:
                 continue
-            if packet["name"] == self.name and packet["port"] == self.tcp_port:
+            if self._is_self(packet, addr[0]):
                 continue
 
             peer_addr = (addr[0], packet["port"])
@@ -136,9 +164,8 @@ class Discovery:
                     expired.append((peer_addr, info["name"]))
                     self.peers.pop(peer_addr, None)
 
+        # an open chat connection is kept: lost HELLOs do not mean the TCP link is dead
         for peer_addr, name in expired:
-            if self.on_peer_offline:
-                self.on_peer_offline(peer_addr)
             self.ui.print_line(f"[*] {name} is offline (timeout)")
 
     def set_status(self, new_status: str):

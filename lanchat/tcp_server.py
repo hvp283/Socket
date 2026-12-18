@@ -2,7 +2,7 @@ import socket
 import threading
 
 from .config import LISTEN_BACKLOG
-from .protocol import *
+from .protocol import recv_header
 from .ui import ConsoleUI
 
 
@@ -17,9 +17,15 @@ class TcpServer:
 
     def _create_tcp_socket(self):
         tcp_socket = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        tcp_socket.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        tcp_socket.bind(("", self.tcp_port))
-        tcp_socket.listen(LISTEN_BACKLOG)
+        # On Windows SO_REUSEADDR lets a 2nd instance bind the same port silently
+        reuse = getattr(socket, "SO_EXCLUSIVEADDRUSE", socket.SO_REUSEADDR)
+        tcp_socket.setsockopt(socket.SOL_SOCKET, reuse, 1)
+        try:
+            tcp_socket.bind(("", self.tcp_port))
+            tcp_socket.listen(LISTEN_BACKLOG)
+        except OSError:
+            tcp_socket.close()
+            raise
         tcp_socket.settimeout(1.0)
         return tcp_socket
 

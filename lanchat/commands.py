@@ -26,6 +26,7 @@ class CommandHandler:
             "/quit": self.cmd_quit,
             "/exit": self.cmd_quit,
         }
+        self._last_list = None  # what the last /list showed, so /chat <n> means that row
 
     def handle(self, line):
         try:
@@ -58,12 +59,16 @@ class CommandHandler:
         for line in HELP_TEXT.splitlines():
             self.ui.print_line(line)
 
-    def cmd_list(self, _arg):
+    def _sorted_peers(self):
         with self.app.state_lock:
-            peers = sorted(
+            return sorted(
                 self.app.peers.items(),
                 key=lambda item: (item[1]["name"].lower(), item[0][0], item[0][1]),
             )
+
+    def cmd_list(self, _arg):
+        peers = self._sorted_peers()
+        self._last_list = peers
         if not peers:
             self.ui.print_line("[*] No peers online yet (waiting for UDP broadcasts ...)")
             return
@@ -87,10 +92,13 @@ class CommandHandler:
             self.ui.print_line("[!] Usage: /chat <name|number>   (see /list)")
             return
 
-        if arg.isdigit():
-            peer = self.app.chat.find_peer_by_number(arg)
-        else:
-            peer = self.app.chat.find_peer_by_name(arg)
+        # a name first: a peer may be called "123"
+        peer = self.app.chat.find_peer_by_name(arg)
+        if peer is None and arg.isascii() and arg.isdigit():
+            rows = self._last_list if self._last_list is not None else self._sorted_peers()
+            index = int(arg) - 1
+            if 0 <= index < len(rows):
+                peer = rows[index]
 
         if peer is not None:
             self.app.chat.open_chat(peer)
@@ -105,12 +113,9 @@ class CommandHandler:
         if peer_key is None:
             self.ui.print_line("[!] No chat selected — use /chat <name> first")
             return
-        with self.app.state_lock:
-            info = self.app.peers.get(peer_key)
-        if info is None:
-            self.ui.print_line("[!] Current chat partner is offline.")
-            return
-        self.app.files.send_file(peer_key, info["name"], arg)
+        # not checked against the UDP list: a peer we chat with may never have been heard by UDP;
+        # if they are really gone the connect fails within CONNECT_TIMEOUT and says so
+        self.app.files.send_file(peer_key, self.app.chat.peer_name(peer_key), arg)
 
     def cmd_leave(self, _arg):
         self.app.chat.leave()

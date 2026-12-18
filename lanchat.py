@@ -6,7 +6,11 @@ def main():
     parser = build_parser()
     args = parse_args(parser)
     ui = ConsoleUI()
-    app = App(args, ui)
+    try:
+        app = App(args, ui)
+    except OSError as e:
+        print(f"[!] Cannot start: {e}")  # e.g. downloads folder cannot be created
+        return
 
     try:
         app.start()

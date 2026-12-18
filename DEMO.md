@@ -143,9 +143,9 @@ Không bắt được trực tiếp thì mở ảnh trong [docs/wireshark/](docs
 
 | Câu hỏi | Trả lời ngắn | Mã nguồn |
 |---|---|---|
-| Xử lý dính gói, vỡ gói thế nào? | Đọc header tới `\n`, giữ phần dư trong bộ đệm, lặp `recv()` đến đủ `length` | [protocol.py](lanchat/protocol.py) |
+| Xử lý dính gói, vỡ gói thế nào? | Đọc header từng byte tới `\n` (không đọc lấn sang payload), rồi lặp `recv()` đến đủ `length` | [protocol.py](lanchat/protocol.py) |
 | Sao không bị chặn khi vừa nghe vừa gõ? | Mỗi việc một luồng: phát UDP, nghe UDP, accept, mỗi kết nối, mỗi file | [tcp_server.py](lanchat/tcp_server.py) |
-| Tránh tranh chấp dữ liệu giữa các luồng? | `Lock` cho bảng peer, chat và màn hình; mỗi socket chat có `send_lock` | [chat.py](lanchat/chat.py), [peers.py](lanchat/peers.py) |
+| Tránh tranh chấp dữ liệu giữa các luồng? | `Lock` cho bảng peer, chat và màn hình; mỗi socket chat có `send_lock` | [chat.py](lanchat/chat.py), [discovery.py](lanchat/discovery.py) |
 | Gửi file tên `..\..\x.exe` thì sao? | Chỉ giữ phần tên cuối, thay ký tự cấm, tránh tên dành riêng của Windows | [file_transfer.py](lanchat/file_transfer.py) |
 | Có mã hóa, xác thực không? | Không. Dữ liệu đi dạng rõ, ai trong LAN cũng có thể giả tên. Chỉ dùng trong mạng tin cậy | |
 | Muốn an toàn hơn thì làm gì? | Bọc TCP bằng TLS (`ssl`), hỏi người nhận trước khi nhận file, gửi xác nhận kèm mã băm | |

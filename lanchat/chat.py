@@ -1,10 +1,11 @@
+import os
 import socket
+import struct
 import threading
 
-from .protocol import *
+from .config import CONNECT_TIMEOUT, ENCODING, MAX_MSG, SEND_TIMEOUT
+from .protocol import encode_bye_frame, encode_msg_frame, recv_exact, recv_header
 from .ui import ConsoleUI
-
-CONNECT_TIMEOUT = 5.0
 
 
 def parse_sender(args):
@@ -18,6 +19,15 @@ def read_msg_payload(sock: socket.socket, length: int) -> str:
     if length > MAX_MSG:
         raise ValueError(f"Tin nhắn vượt quá {MAX_MSG} bytes.")
     return recv_exact(sock, length).decode(ENCODING, errors="replace")
+
+
+def set_send_timeout(sock: socket.socket, seconds: float):
+    """Limit only send(): a stalled peer must not freeze the input line, but recv() may idle forever."""
+    if os.name == "nt":
+        value = struct.pack("I", int(seconds * 1000))
+    else:
+        value = struct.pack("ll", int(seconds), 0)
+    sock.setsockopt(socket.SOL_SOCKET, socket.SO_SNDTIMEO, value)
 
 
 class ChatManager:
@@ -41,13 +51,19 @@ class ChatManager:
         self.history = {}
         self.pending = {}
         self._send_locks = {}
+        self._sent_on = set()  # sockets we already sent a message on
+        self.names = {}  # peer_addr -> last known name, also for peers not in the UDP list
         self.current = None
 
     def _peer_name_locked(self, peer_addr):
         info = self.peers.get(peer_addr)
         if info:
             return info["name"]
-        return f"{peer_addr[0]}:{peer_addr[1]}"
+        return self.names.get(peer_addr, f"{peer_addr[0]}:{peer_addr[1]}")
+
+    def peer_name(self, peer_addr):
+        with self._lock:
+            return self._peer_name_locked(peer_addr)
 
     def _find_addr_locked(self, addr, name=None):
         if addr in self.connections:
@@ -60,23 +76,17 @@ class ChatManager:
                     return peer_addr
         return None
 
-    def find_peer_by_number(self, number):
-        index = int(number) - 1
-        with self._lock:
-            sorted_peers = sorted(
-                self.peers.items(),
-                key=lambda item: (item[1]["name"].lower(), item[0][0], item[0][1]),
-            )
-        if not 0 <= index < len(sorted_peers):
-            self.ui.print_line("[!] Number is not valid, please try again")
-            return None
-        return sorted_peers[index]
-
     def find_peer_by_name(self, name):
+        target = name.lower()
         with self._lock:
             for addr, info in self.peers.items():
-                if info["name"].lower() == name.lower():
+                if info["name"].lower() == target:
                     return addr, info
+            # someone who messaged us but whose HELLO never arrived (e.g. broadcast blocked)
+            for addr in list(self.connections) + list(self.pending):
+                known = self.names.get(addr)
+                if known and known.lower() == target:
+                    return addr, {"name": known}
         return None
 
     def current_peer(self):
@@ -125,6 +135,7 @@ class ChatManager:
 
         with self._lock:
             self.current = peer_addr
+            self.names[peer_addr] = name
             unread = self.pending.pop(peer_addr, [])
 
         ip, port = peer_addr
@@ -137,10 +148,13 @@ class ChatManager:
         return True
 
     def _register(self, sock, peer_addr):
+        set_send_timeout(sock, SEND_TIMEOUT)
         old_sock = None
         with self._lock:
             existing = self.connections.get(peer_addr)
-            if existing is not None and existing is not sock:
+            # If we already sent on the old one, both sides opened a chat at once: closing it
+            # would kill the peer's link too, so keep it open; its receive loop still runs.
+            if existing is not None and existing is not sock and existing not in self._sent_on:
                 old_sock = existing
             self.connections[peer_addr] = sock
             self._send_locks[peer_addr] = threading.Lock()
@@ -153,6 +167,8 @@ class ChatManager:
         text = read_msg_payload(sock, length)
         sock.settimeout(None)
         peer_addr = (addr[0], peer_port)
+        with self._lock:
+            self.names[peer_addr] = peer_name
         self._register(sock, peer_addr)
         self._on_message(peer_addr, peer_name, text)
         self.receive_loop(sock, peer_addr, peer_name)
@@ -169,6 +185,8 @@ class ChatManager:
                 if cmd == "MSG":
                     if len(args) >= 1 and args[0]:
                         peer_name = args[0]
+                        with self._lock:
+                            self.names[peer_addr] = peer_name
                     text = read_msg_payload(sock, length)
                     self._on_message(peer_addr, peer_name, text)
                 elif cmd == "BYE":
@@ -197,8 +215,12 @@ class ChatManager:
     def _on_closed(self, sock, peer_addr, peer_name, bye, reason):
         self._close_socket(sock, send_bye=False)
         with self._lock:
-            if self.connections.get(peer_addr) is not sock:
-                return
+            mapped = self.connections.get(peer_addr)
+            if mapped is not sock:
+                if not (bye and mapped is not None):
+                    return
+                # BYE on a superseded connection: the peer left, so end the one we use too
+                self._close_socket(mapped, send_bye=False)
             del self.connections[peer_addr]
             self._send_locks.pop(peer_addr, None)
             was_current = (self.current == peer_addr)
@@ -225,6 +247,7 @@ class ChatManager:
     def _close_socket(self, sock, send_bye=False, send_lock=None):
         if sock is None:
             return
+        self._sent_on.discard(sock)
         if send_bye:
             if send_lock is None:
                 send_lock = threading.Lock()
@@ -269,6 +292,7 @@ class ChatManager:
 
         try:
             with send_lock:
+                self._sent_on.add(sock)  # before sending, so a racing _register sees it
                 sock.sendall(encode_msg_frame(text, self.my_name, self.my_port))
         except OSError as e:
             self.ui.print_line(f"[!] Failed to send to {peer_name}: {e}")
